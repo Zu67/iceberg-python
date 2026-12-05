@@ -20,6 +20,7 @@ Consolidated behavior tests for InMemoryCatalog and SqlCatalog.
 """
 
 import json
+import logging
 import os
 from collections.abc import Callable, Generator
 from pathlib import Path
@@ -31,7 +32,7 @@ from pydantic_core import ValidationError
 from pytest_lazy_fixtures import lf
 from sqlalchemy.exc import IntegrityError
 
-from pyiceberg.catalog import Catalog
+from pyiceberg.catalog import Catalog, delete_data_files
 from pyiceberg.exceptions import (
     CommitFailedException,
     NamespaceAlreadyExistsError,
@@ -40,7 +41,9 @@ from pyiceberg.exceptions import (
     NoSuchTableError,
     TableAlreadyExistsError,
 )
+from pyiceberg.io import FileIO, InputFile, OutputFile
 from pyiceberg.io.pyarrow import _dataframe_to_data_files, schema_to_pyarrow
+from pyiceberg.manifest import ManifestFile
 from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC, PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.table import Table, TableProperties
@@ -583,6 +586,91 @@ def test_purge_encrypted_table_without_kms_client(
         catalog.purge_table(test_table_identifier)
 
     assert catalog.table_exists(test_table_identifier)
+
+
+def _local_path(uri: str) -> str:
+    return uri.removeprefix("file://")
+
+
+def test_purge_table_skips_already_missing_manifest_files(
+    catalog: Catalog,
+    random_table_identifier: Identifier,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A REST catalog may remove a manifest or manifest list before the client purges remaining files."""
+    namespace = Catalog.namespace_from(random_table_identifier)
+    catalog.create_namespace(namespace)
+    pa_table = pa.table({"x": pa.array([1, 2, 3], type=pa.int64())})
+
+    for missing in ("manifest-list", "manifest"):
+        identifier = (*random_table_identifier[:-1], f"{random_table_identifier[-1]}_{missing}")
+        table = catalog.create_table(
+            identifier,
+            pa_table.schema,
+            properties={TableProperties.MANIFEST_MERGE_ENABLED: "false"},
+        )
+        table.append(pa_table)
+        table.append(pa_table)
+
+        snapshots = table.metadata.snapshots
+        assert len(snapshots) >= 2
+        metadata_location = table.metadata_location
+        later_manifests = snapshots[-1].manifests(table.io)
+        assert later_manifests
+
+        if missing == "manifest-list":
+            missing_path = snapshots[0].manifest_list
+            expected_log = f"Manifest list file {missing_path} was already deleted"
+            expected_deleted = [
+                entry.data_file.file_path
+                for manifest in later_manifests
+                for entry in manifest.fetch_manifest_entry(table.io, discard_deleted=False)
+            ]
+        else:
+            missing_path = later_manifests[-1].manifest_path
+            expected_log = f"Manifest file {missing_path} was already deleted"
+            expected_deleted = [
+                entry.data_file.file_path
+                for manifest in later_manifests[:-1]
+                for entry in manifest.fetch_manifest_entry(table.io, discard_deleted=False)
+            ]
+
+        os.remove(_local_path(missing_path))
+
+        caplog.clear()
+        with caplog.at_level(logging.DEBUG, logger="pyiceberg.catalog"):
+            catalog.purge_table(identifier)
+
+        assert expected_log in caplog.text
+        with pytest.raises(NoSuchTableError):
+            catalog.load_table(identifier)
+        assert not os.path.exists(_local_path(metadata_location))
+        for path in expected_deleted:
+            assert not os.path.exists(_local_path(path))
+
+
+def test_delete_data_files_propagates_other_read_errors() -> None:
+    class PermissionDeniedIO(FileIO):
+        def new_input(self, location: str) -> InputFile:
+            raise PermissionError(f"denied: {location}")
+
+        def new_output(self, location: str) -> OutputFile:
+            raise NotImplementedError
+
+        def delete(self, location: str | InputFile | OutputFile) -> None:
+            raise NotImplementedError
+
+    manifest = ManifestFile.from_args(
+        manifest_path="file:///warehouse/snap-1-m0.avro",
+        manifest_length=0,
+        partition_spec_id=0,
+        added_snapshot_id=1,
+        sequence_number=0,
+        partitions=[],
+    )
+
+    with pytest.raises(PermissionError, match="denied"):
+        delete_data_files(PermissionDeniedIO(), [manifest])
 
 
 # List tables tests

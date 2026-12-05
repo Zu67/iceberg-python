@@ -354,7 +354,7 @@ def delete_files(io: FileIO, files_to_delete: set[str], file_type: str) -> None:
 def delete_data_files(io: FileIO, manifests_to_delete: list[ManifestFile]) -> None:
     """Delete data files linked to given manifests.
 
-    Log warnings if failing to delete any file.
+    Log warnings if failing to delete any file. A missing manifest is skipped so remaining files can still be deleted.
 
     Args:
         io: The FileIO used to delete the object.
@@ -362,7 +362,13 @@ def delete_data_files(io: FileIO, manifests_to_delete: list[ManifestFile]) -> No
     """
     deleted_files: dict[str, bool] = {}
     for manifest_file in manifests_to_delete:
-        for entry in manifest_file.fetch_manifest_entry(io, discard_deleted=False):
+        try:
+            entries = manifest_file.fetch_manifest_entry(io, discard_deleted=False)
+        except FileNotFoundError:
+            # The manifest is already gone, for example because a REST catalog server removed it.
+            logger.debug(f"Manifest file {manifest_file.manifest_path} was already deleted")
+            continue
+        for entry in entries:
             path = entry.data_file.file_path
             if not deleted_files.get(path, False):
                 try:
@@ -575,6 +581,7 @@ class Catalog(ABC):
         """Drop a table and purge all data and metadata files.
 
         Note: This method only logs warning rather than raise exception when encountering file deletion failure.
+        Manifest lists and manifests that are already missing are skipped so remaining files can still be deleted.
 
         Args:
             identifier (str | Identifier): Table identifier.
@@ -1033,7 +1040,11 @@ class MetastoreCatalog(Catalog, ABC):
         manifest_lists_to_delete = set()
         manifests_to_delete: list[ManifestFile] = []
         for snapshot in metadata.snapshots:
-            manifests_to_delete += snapshot.manifests(io, encryption_manager)
+            try:
+                manifests_to_delete += snapshot.manifests(io, encryption_manager)
+            except FileNotFoundError:
+                # The manifest list is already gone, for example because a REST catalog server removed it.
+                logger.debug(f"Manifest list file {snapshot.manifest_list} was already deleted")
             manifest_lists_to_delete.add(snapshot.manifest_list)
 
         manifest_paths_to_delete = {manifest.manifest_path for manifest in manifests_to_delete}
